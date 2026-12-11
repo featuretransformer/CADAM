@@ -536,6 +536,22 @@ function createChatProviders(): ChatProviders {
 }
 
 /**
+ * Free OpenRouter models occasionally fail before producing output (for
+ * example, NVIDIA's content-safety screening has returned "temporarily
+ * unavailable"). OpenRouter's ordered `models` fallback list lets the same
+ * request fail over to another free, tool-capable model instead of ending the
+ * turn with an empty response. The primary is repeated first so normal turns
+ * still use the selected model.
+ */
+const OPENROUTER_FREE_FALLBACKS: Record<string, string[]> = {
+  'nvidia/nemotron-3.5-super-vl:free': [
+    'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
+    'meta/muse-ember-1.1:free',
+    'nvidia/nemotron-3-ultra-550b-a55b:free',
+  ],
+};
+
+/**
  * Map a `<provider>/<model>` ID to a configured LanguageModel + the
  * provider-specific options the AI SDK expects at the streamText boundary.
  *
@@ -553,10 +569,14 @@ function buildChatModel(
     thinking && thinkingBudget !== THINKING_BUDGET_TOKENS;
 
   if (providerFor(modelId) === 'openrouter') {
+    const fallbacks = OPENROUTER_FREE_FALLBACKS[modelId];
     return {
       model: providers.openrouter().chat(modelId, {
         ...(thinking ? { reasoning: { max_tokens: thinkingBudget } } : {}),
         usage: { include: true },
+        ...(fallbacks
+          ? { extraBody: { models: [modelId, ...fallbacks] } }
+          : {}),
       }),
     };
   }
