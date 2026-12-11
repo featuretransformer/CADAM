@@ -40,10 +40,62 @@ function serveOpenScadWasmInDev(): Plugin {
   };
 }
 
+/**
+ * Serve the STEP exporter's engine binaries in dev.
+ *
+ * The STEP worker fetches `occt-wasm.wasm` and the mesh engine's
+ * `index_bg.wasm` from `node_modules` URLs produced by Vite's `?url` imports.
+ * TanStack Start's dev HTML fallback answers those same-origin fetches
+ * (`Sec-Fetch-Dest: empty`) with `index.html`, which then fails
+ * `WebAssembly.instantiate` with "expected magic word". Production serves the
+ * hashed copies from `assets/`, so this middleware is dev-only.
+ */
+function serveStepEngineWasmInDev(): Plugin {
+  return {
+    name: 'serve-step-engine-wasm-in-dev',
+    configureServer(server) {
+      const wasmFiles = new Map<string, string>([
+        [
+          `${normalizedAppBase}/node_modules/occt-wasm/dist/occt-wasm.wasm`,
+          path.resolve(__dirname, 'node_modules/occt-wasm/dist/occt-wasm.wasm'),
+        ],
+        [
+          `${normalizedAppBase}/node_modules/brepjs-mesh2solid/wasm/index_bg.wasm`,
+          path.resolve(
+            __dirname,
+            'node_modules/brepjs-mesh2solid/wasm/index_bg.wasm',
+          ),
+        ],
+      ]);
+
+      server.middlewares.use((req, res, next) => {
+        if (!req.url) return next();
+
+        const url = new URL(req.url, 'http://localhost');
+        // Vite serves `?url` imports as a JavaScript module that exports the
+        // asset path. Let those through; only the follow-up asset fetch (no
+        // `import` query) needs the raw bytes.
+        if (url.searchParams.has('import')) return next();
+
+        const wasmPath = wasmFiles.get(url.pathname);
+        if (!wasmPath) return next();
+
+        res.statusCode = 200;
+        res.setHeader('Content-Type', 'application/wasm');
+        res.setHeader('Cache-Control', 'no-cache');
+        fs.createReadStream(wasmPath)
+          .on('error', (error) => next(error))
+          .pipe(res);
+      });
+    },
+  };
+}
+
 export default defineConfig({
   base: appBase,
   plugins: [
     serveOpenScadWasmInDev(),
+    serveStepEngineWasmInDev(),
     tanstackStart({
       router: {
         basepath: normalizedAppBase,
@@ -110,6 +162,7 @@ export default defineConfig({
   },
   server: {
     port: 3000,
+    strictPort: true,
     open: false,
   },
   optimizeDeps: {

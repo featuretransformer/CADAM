@@ -2,17 +2,11 @@ import { Link, useNavigate, useLocation } from '@tanstack/react-router';
 import { Button } from '@/components/ui/button';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/contexts/AuthContext';
-import { supabase } from '@/lib/supabase';
+import { startGoogleSignIn } from '@/lib/ssoAuth';
 import { useMutation } from '@tanstack/react-query';
 import { GoogleIcon } from '@/components/icons/CompanyIcons';
 import { useEffect } from 'react';
 import { validateRedirectUrl } from '@/lib/utils';
-
-function getAppRedirectUrl(path: string) {
-  const basePath = import.meta.env.BASE_URL.replace(/\/$/, '');
-
-  return `${window.location.origin}${basePath}${path}`;
-}
 
 export function SignUpView() {
   const { toast } = useToast();
@@ -35,18 +29,7 @@ export function SignUpView() {
   const { mutate: signInWithGoogle, isPending: isSigningInWithGoogle } =
     useMutation({
       mutationFn: async () => {
-        // Use Supabase's built-in redirectTo parameter with validated URL
-        const redirectTo =
-          redirectPath !== '/'
-            ? getAppRedirectUrl(redirectPath)
-            : getAppRedirectUrl('/');
-
-        await supabase.auth.signInWithOAuth({
-          provider: 'google',
-          options: {
-            redirectTo,
-          },
-        });
+        await startGoogleSignIn(redirectPath);
       },
       onError: (error) => {
         toast({

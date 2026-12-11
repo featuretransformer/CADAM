@@ -10,6 +10,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { ParameterInput } from '@/components/parameter/ParameterInput';
+import { VersionHistory } from '@/components/parameter/VersionHistory';
 import { validateParameterValue } from '@/utils/parameterUtils';
 import {
   downloadSTLFile,
@@ -18,6 +19,8 @@ import {
   type DxfExporter,
 } from '@/utils/downloadUtils';
 import { useToast } from '@/hooks/use-toast';
+import { useStepExport } from '@/hooks/useStepExport';
+import type { CadVersion } from '@shared/cadState';
 
 interface ParameterSheetContentProps {
   parameters: Parameter[];
@@ -25,9 +28,17 @@ interface ParameterSheetContentProps {
   currentOutput?: Blob;
   dxfExporter?: DxfExporter | null;
   code?: string;
+  versions?: CadVersion[];
+  currentVersionKey?: string;
+  onRestoreVersion?: (version: CadVersion) => void;
+  onUndo?: () => void;
+  onRedo?: () => void;
+  canUndo?: boolean;
+  canRedo?: boolean;
+  versionActionsDisabled?: boolean;
 }
 
-type DownloadFormat = 'stl' | 'scad' | 'dxf';
+type DownloadFormat = 'stl' | 'step' | 'scad' | 'dxf';
 
 export function ParameterSheetContent({
   parameters,
@@ -35,10 +46,19 @@ export function ParameterSheetContent({
   currentOutput,
   dxfExporter,
   code,
+  versions,
+  currentVersionKey,
+  onRestoreVersion,
+  onUndo,
+  onRedo,
+  canUndo = false,
+  canRedo = false,
+  versionActionsDisabled = false,
 }: ParameterSheetContentProps) {
   const { toast } = useToast();
   const [selectedFormat, setSelectedFormat] = useState<DownloadFormat>('stl');
   const [isExporting, setIsExporting] = useState(false);
+  const stepExport = useStepExport(currentOutput);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingParametersRef = useRef<Parameter[] | null>(null);
   const latestParametersRef = useRef(parameters);
@@ -134,14 +154,17 @@ export function ParameterSheetContent({
 
   const downloadHandlers: Record<DownloadFormat, () => void | Promise<void>> = {
     stl: handleDownloadSTL,
+    step: () => stepExport.exportStep(),
     scad: handleDownloadOpenSCAD,
     dxf: handleDownloadDXF,
   };
   const formatAvailable: Record<DownloadFormat, boolean> = {
     stl: !!currentOutput,
+    step: !!currentOutput && !stepExport.isExporting,
     scad: !!code,
     dxf: !!dxfExporter && !isExporting,
   };
+  const isBusy = isExporting || stepExport.isExporting;
 
   const handleDownload = async () => {
     await downloadHandlers[selectedFormat]();
@@ -151,6 +174,24 @@ export function ParameterSheetContent({
 
   return (
     <div className="flex h-full min-h-0 w-full flex-col">
+      {versions && onRestoreVersion && onUndo && onRedo && (
+        <div className="flex items-center justify-between border-b border-adam-neutral-700 px-4 py-2">
+          <span className="text-xs font-semibold text-adam-text-primary">
+            Versions
+          </span>
+          <VersionHistory
+            versions={versions}
+            currentKey={currentVersionKey}
+            onRestore={onRestoreVersion}
+            onUndo={onUndo}
+            onRedo={onRedo}
+            canUndo={canUndo}
+            canRedo={canRedo}
+            disabled={versionActionsDisabled}
+            compact
+          />
+        </div>
+      )}
       <ScrollArea className="min-h-0 w-full flex-1 px-4">
         <div className="flex flex-col gap-6 pb-4 pt-2">
           {parameters.map((param) => (
@@ -170,7 +211,7 @@ export function ParameterSheetContent({
             aria-label={`download ${selectedFormat.toUpperCase()} file`}
             className="flex-1 rounded-r-none bg-adam-neutral-50 text-adam-neutral-800 hover:bg-adam-neutral-100 hover:text-adam-neutral-900"
           >
-            {isExporting ? (
+            {isBusy ? (
               <Loader2 className="mr-2 h-4 w-4 animate-spin" />
             ) : (
               <Download className="mr-2 h-4 w-4" />
@@ -196,6 +237,16 @@ export function ParameterSheetContent({
                 <span className="text-sm">.STL</span>
                 <span className="col-span-2 text-xs text-adam-text-primary/60">
                   3D Printing
+                </span>
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                onClick={() => setSelectedFormat('step')}
+                disabled={!formatAvailable.step}
+                className="grid cursor-pointer grid-cols-3 text-adam-text-primary"
+              >
+                <span className="text-sm">.STEP</span>
+                <span className="col-span-2 text-xs text-adam-text-primary/60">
+                  Editable solid (beta)
                 </span>
               </DropdownMenuItem>
               <DropdownMenuItem

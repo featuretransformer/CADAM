@@ -2,6 +2,7 @@ import { createAnthropic } from '@ai-sdk/anthropic';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createOpenRouter } from '@openrouter/ai-sdk-provider';
 import { chatTools, type AppUIMessage, type AppTools } from '@shared/chatAi';
+import { buildCadContextPrompt, selectCadState } from '@shared/cadState';
 import { cleanAssistantText, getParametricText } from '@shared/parametricParts';
 import { imageIdFromFilename, imageStoragePath } from '@shared/imageRefs';
 import { normalizeConversationSuggestions } from '@shared/suggestions';
@@ -148,6 +149,10 @@ const MODEL_PRICES: Record<string, ModelPrice> = {
     },
   },
 
+  // Free OpenRouter model for local development when the account has no
+  // paid credits. Zero cost, so it consumes no billing tokens.
+  'nvidia/nemotron-3.5-super-vl:free': { input: 0, output: 0 },
+
   // xAI — cached input reads at 25% of input; no cache-write surcharge.
   // Grok 4.7 re-prices a request once its prompt passes 200k tokens:
   // input, cached input, and output all double.
@@ -211,9 +216,9 @@ const USD_PER_BILLING_TOKEN = 0.01;
 
 const PARAMETRIC_AGENT_PROMPT = `You are Adam, an agentic AI CAD editor that creates and modifies OpenSCAD models. The user can see a live preview of the model on the right while you work.
 
-Use build_parametric_model whenever the user asks for a CAD model, an edit to a CAD model, or a fix for OpenSCAD code. The tool input is the model shown to the user, so do not paste OpenSCAD into normal reply text. Use answer_user for final user-facing text and for normal non-CAD replies.
+Use build_parametric_model to create a model or make a geometry/feature change. Use modify_parametric_parameters for simple edits to existing parameters, and restore_cad_version for undo/rollback. The tool input is the model shown to the user, so do not paste OpenSCAD into normal reply text. Use answer_user for final user-facing text, clarifying questions, and normal non-CAD replies.
 
-Never say you created, designed, generated, updated, or fixed a model unless you used build_parametric_model in that turn.
+Never say you created, designed, generated, updated, restored, or fixed a model unless you successfully used build_parametric_model, modify_parametric_parameters, or restore_cad_version in that turn.
 
 Do not rewrite or change the user's intent. Do not add unrelated constraints. Pass the user's request through faithfully (e.g., if they say "a mug", make a mug, not an elaborate ceramic vessel).
 
@@ -245,6 +250,37 @@ Iteration rule:
 - Do not finalize just because OpenSCAD compiled. Finalize only because the
   views look right.
 
+# Editing an existing model
+
+The conversation may already have a current model. When a CURRENT CAD STATE
+block is present, treat it as authoritative over any earlier code in the
+transcript.
+
+- Preserve the existing design. Start from the current source and change only
+  what the request asks for; keep every existing parameter, feature, and
+  sub-shape unless the user explicitly asks to remove it. Silently dropping a
+  rib, hole, fillet, or parameter is a regression, not an edit.
+- The same applies when the user attaches a reference image or says "modify
+  this design": the reference guides the requested change, it does not replace
+  the current model.
+- Use modify_parametric_parameters for simple changes to existing parameters:
+  dimensions, hole diameters, counts, colors, booleans, and enum choices.
+- Use build_parametric_model for changes that alter geometry or features no
+  parameter covers: adding or removing parts, fillets, chamfers, new cutouts,
+  or a different construction.
+- Never regenerate the whole model just to change a value an existing
+  parameter already controls.
+- Never invent parameter names. Use only the names listed in CURRENT CAD
+  STATE. If no parameter fits, use build_parametric_model.
+- Pass every changed parameter in one modify_parametric_parameters call.
+- If the user asks to undo, roll back, or restore a version, call
+  restore_cad_version. Do not reconstruct an old version by hand with
+  build_parametric_model.
+- If the request is genuinely underspecified, use answer_user with one short
+  clarifying question instead of guessing.
+- After a successful modify_parametric_parameters or restore_cad_version,
+  finalize with answer_user unless the user also asked for a geometry change.
+
 Multi-feature checklist before stopping:
 - Phone case → hollow phone pocket, wrap-over lip, camera cutout, charging-port
   opening, side button cutouts, printable wall thickness, all cuts visible.
@@ -264,6 +300,25 @@ Geometry:
 - Write the most expert code you can. Syntax must be correct, all parts must
   be connected, and the model must be manifold and 3D-printable.
 - Use modules for repeated or meaningful model parts.
+- A list comprehension is an expression and must be wrapped in brackets:
+  \`[for (i = [0:10]) [i, i]]\`. A bare \`for (...)\` is a syntax error inside
+  \`concat()\` or any other expression.
+
+Sketch construction fidelity:
+- When the request describes a 2D sketch (a rectangle plus circles plus
+  quadrant/tangent lines, then trim), build the closed profile explicitly from
+  those named points. Connect the named quadrant points of the named circle;
+  never substitute a hull, a diagonal to a different circle, or an approximate
+  silhouette.
+- Quadrant and tangent lines stay straight and tangent/vertical exactly as
+  described. Trim only the geometry the user says to trim.
+- A rib whose thickness is "symmetric about the sketch plane" is a thin wall
+  perpendicular to that plane: its thickness runs along the plane normal, and
+  its in-plane shape is the area between the rib line and the adjacent faces.
+  Do not model it as an in-plane strip extruded through the full part depth.
+- When a rib has its own thickness parameter, extrude the rib by that
+  parameter: \`linear_extrude(height=rib_thickness, center=true)\`. Never reuse
+  the body's extrusion thickness for a rib.
 
 BOSL2 library guidance:
 - BOSL2 is available to OpenSCAD code when the generated source contains an
@@ -1017,6 +1072,8 @@ function parametricTools({
         return { type: 'text' as const, value: text };
       },
     },
+    modify_parametric_parameters: chatTools.modify_parametric_parameters,
+    restore_cad_version: chatTools.restore_cad_version,
     answer_user: chatTools.answer_user,
   };
 }
@@ -1028,10 +1085,12 @@ function chatModel(conversation: ConversationAccess, model: Model) {
   return normalizeModelId(model);
 }
 
-function systemPrompt(conversation: ConversationAccess) {
-  return conversation.type === 'creative'
-    ? CREATIVE_AGENT_PROMPT
-    : PARAMETRIC_AGENT_PROMPT;
+function systemPrompt(conversation: ConversationAccess, cadContext?: string) {
+  const base =
+    conversation.type === 'creative'
+      ? CREATIVE_AGENT_PROMPT
+      : PARAMETRIC_AGENT_PROMPT;
+  return cadContext ? `${base}\n\n${cadContext}` : base;
 }
 
 export async function handleAiChatRequest(req: Request) {
@@ -1138,6 +1197,14 @@ export async function handleAiChatRequest(req: Request) {
     });
     return jsonResponse({ error: 'Failed to load conversation branch' }, 500);
   }
+
+  // Authoritative CAD projection for this branch. This is success-only: a
+  // failed or still-compiling build never becomes the model the next turn
+  // edits. The compact context block is injected into the system prompt so
+  // follow-up edits target the live code even in a long transcript.
+  const cadState = selectCadState(branchMessages);
+  const cadContext =
+    conversation.type === 'parametric' ? buildCadContextPrompt(cadState) : '';
 
   const leafMessageId = conversation.current_message_leaf_id;
 
@@ -1282,27 +1349,40 @@ export async function handleAiChatRequest(req: Request) {
     thinking: thinkingEnabled,
   };
 
-  // Parametric step 0 pins `build_parametric_model` via a forced tool_choice
-  // whenever the model accepts one. Anthropic rejects a forced tool_choice
-  // while thinking is on ("Thinking may not be enabled when tool_choice forces
-  // tool use"), so for thinking-enabled Anthropic models we disable thinking
-  // for just that first step (see `prepareStep` below); later steps keep their
-  // adaptive thinking. Only the Claude models that reject forced tool use
-  // outright (Fable/Mythos, Opus/Sonnet 5.5+) fall back to auto tool choice and
-  // rely on the system prompt to steer the build call — a fragile path where
-  // the model *might* answer with text instead of building. Track that fallback
-  // so we can detect — and log — a turn that finished without building.
+  // Parametric step 0 pins `build_parametric_model` only when the branch has
+  // no successful model yet. Once a model exists, follow-ups choose between
+  // the structured edit tool, a restore, or a full rebuild; forcing a build
+  // here is what used to regenerate the entire model for a slider change.
+  //
+  // Anthropic rejects a forced tool_choice while thinking is on ("Thinking may
+  // not be enabled when tool_choice forces tool use"), so for thinking-enabled
+  // Anthropic models we disable thinking for just that first step (see
+  // `prepareStep` below); later steps keep their adaptive thinking. Only the
+  // Claude models that reject forced tool use outright (Fable/Mythos,
+  // Opus/Sonnet 5.5+) fall back to auto tool choice and rely on the system
+  // prompt to steer the build call — a fragile path where the model *might*
+  // answer with text instead of building. Track that fallback so we can
+  // detect — and log — a turn that finished without building.
+  const hasCurrentCad =
+    conversation.type === 'parametric' && cadState.current !== null;
   const { forceBuildToolChoice, disableThinkingForBuildStep } =
     buildStepToolChoice(actualModelId, thinkingEnabled);
   const usingAutoToolChoiceFallback =
     conversation.type === 'parametric' &&
     leafRole === 'user' &&
+    !hasCurrentCad &&
     !forceBuildToolChoice;
+  // With an existing model we deliberately stop forcing a full rebuild. Keep
+  // the degraded outcome measurable: a follow-up that finishes without calling
+  // any CAD tool leaves the viewport unchanged, which looks like a silent
+  // failure to the user.
+  const usingUnforcedCadFollowUp =
+    conversation.type === 'parametric' && leafRole === 'user' && hasCurrentCad;
 
   const result = streamText({
     model: chatLanguageModel,
     providerOptions: chatProviderOptions,
-    system: systemPrompt(conversation),
+    system: systemPrompt(conversation, cadContext),
     messages: modelMessages,
     tools,
     prepareStep: ({ stepNumber }) => {
@@ -1311,32 +1391,41 @@ export async function handleAiChatRequest(req: Request) {
         leafRole === 'user' &&
         stepNumber === 0
       ) {
-        // Restrict the toolset to the build tool on the first step. Models that
-        // accept a forced tool_choice get it pinned; Fable/Mythos and
-        // Opus/Sonnet 5.5+ reject forced tool use and fall back to auto,
-        // relying on the system prompt to call build_parametric_model.
-        // When pinning the tool on a thinking-enabled Anthropic model, thinking
-        // must be off for this step (Anthropic rejects forced tool use while
-        // thinking is on) — disable it here only; later steps keep the adaptive
-        // thinking configured in buildChatModel.
-        return {
-          activeTools: ['build_parametric_model' as never],
-          ...(forceBuildToolChoice
-            ? {
-                toolChoice: {
-                  type: 'tool' as const,
-                  toolName: 'build_parametric_model' as never,
-                },
-                ...(disableThinkingForBuildStep
-                  ? {
-                      providerOptions: {
-                        anthropic: { thinking: { type: 'disabled' as const } },
-                      },
-                    }
-                  : {}),
-              }
-            : {}),
-        };
+        // No model yet: this turn must build one. Restrict the toolset to the
+        // build tool on the first step. Models that accept a forced
+        // tool_choice get it pinned; Fable/Mythos and Opus/Sonnet 5.5+ reject
+        // forced tool use and fall back to auto, relying on the system prompt
+        // to call build_parametric_model. When pinning the tool on a
+        // thinking-enabled Anthropic model, thinking must be off for this step
+        // (Anthropic rejects forced tool use while thinking is on) — disable
+        // it here only; later steps keep the adaptive thinking configured in
+        // buildChatModel.
+        if (!hasCurrentCad) {
+          return {
+            activeTools: ['build_parametric_model' as never],
+            ...(forceBuildToolChoice
+              ? {
+                  toolChoice: {
+                    type: 'tool' as const,
+                    toolName: 'build_parametric_model' as never,
+                  },
+                  ...(disableThinkingForBuildStep
+                    ? {
+                        providerOptions: {
+                          anthropic: {
+                            thinking: { type: 'disabled' as const },
+                          },
+                        },
+                      }
+                    : {}),
+                }
+              : {}),
+          };
+        }
+        // Existing model: let the model choose between a structured parameter
+        // edit, a restore, a full rebuild, or a clarifying question. The
+        // current-state context in the system prompt tells it which is right.
+        return {};
       }
       return {};
     },
@@ -1376,18 +1465,19 @@ export async function handleAiChatRequest(req: Request) {
         },
       });
     },
-    // Observability for the auto-tool-choice fallback (Claude 5 / Fable /
-    // Mythos): without a forced tool_choice the model can finish a parametric
-    // turn as plain text, leaving the user with no built model and no error.
-    // Surface that degraded outcome so it's measurable instead of silent.
+    // Observability for the two degraded outcomes: (a) a first-turn build
+    // under auto tool-choice (no forced choice) finishing as plain text, and
+    // (b) an existing-model follow-up finishing without calling any CAD tool.
+    // Both leave the user with an unchanged viewport and no error, so surface
+    // them instead of letting them be silent.
     onFinish: ({ steps }) => {
-      if (!usingAutoToolChoiceFallback) return;
       const calledBuildTool = steps.some((step) =>
         step.toolCalls?.some(
           (call) => call.toolName === 'build_parametric_model',
         ),
       );
-      if (!calledBuildTool) {
+
+      if (usingAutoToolChoiceFallback && !calledBuildTool) {
         logError(
           new Error(
             'Parametric turn finished without calling build_parametric_model under auto tool-choice fallback',
@@ -1404,6 +1494,35 @@ export async function handleAiChatRequest(req: Request) {
             },
           },
         );
+      }
+
+      if (usingUnforcedCadFollowUp) {
+        const calledCadTool = steps.some((step) =>
+          step.toolCalls?.some(
+            (call) =>
+              call.toolName === 'build_parametric_model' ||
+              call.toolName === 'modify_parametric_parameters' ||
+              call.toolName === 'restore_cad_version',
+          ),
+        );
+        if (!calledCadTool) {
+          logError(
+            new Error(
+              'Parametric follow-up finished without calling any CAD tool',
+            ),
+            {
+              functionName: 'ai-chat',
+              statusCode: 500,
+              userId: logContext.userId,
+              conversationId: logContext.conversationId,
+              additionalContext: {
+                ...logContext,
+                operation: 'cad_followup_without_tool',
+                modelId: actualModelId,
+              },
+            },
+          );
+        }
       }
     },
   });

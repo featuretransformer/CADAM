@@ -23,6 +23,7 @@ import {
   type ChatMessage,
 } from '@/lib/aiMessages';
 import parseParameters from '@shared/parseParameters';
+import { selectCadState, type CadVersion } from '@shared/cadState';
 import { normalizeModelId } from '@shared/models';
 import { supabase } from '@/lib/supabase';
 import { updateParameter } from '@/lib/utils';
@@ -34,10 +35,7 @@ import {
 } from '@/services/messageService';
 import type { DxfExporter } from '@/utils/downloadUtils';
 import type { AppUIMessage } from '@shared/chatAi';
-import {
-  isParametricArtifact,
-  replaceBuildParametricModelOutput,
-} from '@shared/parametricParts';
+import { replaceParametricArtifact } from '@shared/parametricParts';
 import Tree from '@shared/Tree';
 import type {
   Conversation,
@@ -194,7 +192,7 @@ function ConversationEditor() {
       ? normalizeModelId(conversation.settings.model)
       : conversation.type === 'creative'
         ? 'quality'
-        : 'google/gemini-3.8-flash',
+        : 'nvidia/nemotron-3.5-super-vl:free',
   );
   const [activePreview, setActivePreview] = useState<ActivePreview>(null);
   const [parameters, setParameters] = useState<Parameter[]>([]);
@@ -206,6 +204,16 @@ function ConversationEditor() {
   // matches the legacy ParametricPreviewSection behavior.
   const [isChatStreaming, setIsChatStreaming] = useState(false);
   const baseCodeRef = useRef<string | null>(null);
+
+  // Version history UI: `redoStack` holds versions the user undid, in
+  // last-in-first-out order. It is deliberately in-memory — redo is a
+  // convenience for the current session, while the DB rows remain the
+  // permanent, append-only history.
+  const [redoStack, setRedoStack] = useState<CadVersion[]>([]);
+  const [isVersionActionPending, setIsVersionActionPending] = useState(false);
+  const versionRestoreRef = useRef<
+    ((version: CadVersion) => Promise<void>) | null
+  >(null);
 
   // `dxfExporter` is itself a function, so we MUST use the lazy-set form
   // when OpenSCADPreview hands us a new exporter — `setDxfExporter(fn)`
@@ -244,6 +252,14 @@ function ConversationEditor() {
     () => branchForLeaf(leafId),
     [branchForLeaf, leafId],
   );
+  // Success-only authoritative CAD state for the current branch. Drives the
+  // preview fallback, the version panel, and undo/redo. Every successful tool
+  // output updates the messages cache (see `handleToolOutput`), so this stays
+  // live during a turn without reading the streaming SDK state.
+  const cadState = useMemo(
+    () => selectCadState(initialBranch),
+    [initialBranch],
+  );
 
   const updateSelectedModel = useCallback(
     (nextModel: Model) => {
@@ -267,6 +283,9 @@ function ConversationEditor() {
   const handleSendParts = useCallback(
     async (parts: AppUIMessage['parts']) => {
       if (!user?.id) throw new Error('User must be authenticated');
+      // A new user instruction starts a new branch of intent; old redo
+      // targets no longer make sense.
+      setRedoStack([]);
       await ensureInputRecords({
         parts,
         conversationId: conversation.id,
@@ -390,6 +409,166 @@ function ConversationEditor() {
     [branchForLeaf, conversation.id, queryClient],
   );
 
+  /**
+   * Append the chosen successful version as a NEW assistant message.
+   *
+   * Restores are append-only on purpose: the conversation keeps the user's
+   * "undo"/"restore" instruction and the next model turn sees the restored
+   * code as the current model. `metadata.cadRestoreSource` points back at the
+   * source version so undo can step past restore copies instead of bouncing
+   * between two states.
+   */
+  const handleRestoreVersion = useCallback(
+    async (version: CadVersion) => {
+      if (!user?.id) throw new Error('User must be authenticated');
+      const newId = crypto.randomUUID();
+      const toolCallId = crypto.randomUUID();
+      const artifact: ParametricArtifact = {
+        ...version.artifact,
+        version: `v${cadState.versions.length + 1}`,
+      };
+      const parts: AppUIMessage['parts'] = [
+        {
+          type: 'text',
+          text: `Restored ${version.label} — ${artifact.title}.`,
+          state: 'done',
+        },
+        {
+          type: 'tool-build_parametric_model',
+          toolCallId,
+          state: 'output-available',
+          input: artifact,
+          output: {
+            status: 'success',
+            message: `Restored ${version.label}.`,
+          },
+        },
+      ];
+      const metadata = { cadRestoreSource: version.key };
+      const parentId = conversation.current_message_leaf_id ?? null;
+      const role: Message['role'] = 'assistant';
+      // `UIMessagePart` carries `unknown` tool input/output slots, which the
+      // generated `Json` row type cannot accept directly. Round-trip through
+      // JSON the same way `handleRestore` does — this is also what actually
+      // lands in the jsonb column.
+      const serializedParts = JSON.parse(JSON.stringify(parts));
+      const serializedMetadata = JSON.parse(JSON.stringify(metadata));
+
+      setIsVersionActionPending(true);
+      try {
+        const { error } = await supabase.from('messages').insert({
+          id: newId,
+          conversation_id: conversation.id,
+          role,
+          parts: serializedParts,
+          metadata: serializedMetadata,
+          parent_message_id: parentId,
+          rating: 0,
+        });
+        if (error) throw error;
+
+        queryClient.setQueryData(
+          ['conversation', conversation.id],
+          (old: Conversation | undefined) =>
+            old ? { ...old, current_message_leaf_id: newId } : old,
+        );
+        queryClient.setQueryData(
+          ['messages', conversation.id],
+          (old: Message[] | undefined): Message[] => [
+            ...(old ?? []),
+            {
+              id: newId,
+              conversation_id: conversation.id,
+              role,
+              parts: serializedParts,
+              metadata: serializedMetadata,
+              parent_message_id: parentId,
+              rating: 0,
+              created_at: new Date().toISOString(),
+            },
+          ],
+        );
+        queryClient.invalidateQueries({
+          queryKey: ['messages', conversation.id],
+        });
+
+        const parentPath = parentId ? branchForLeaf(parentId) : [];
+        const newBranch: AppUIMessage[] = [
+          ...parentPath,
+          { id: newId, role, parts, metadata },
+        ];
+        return { newBranch, artifact, messageId: newId };
+      } finally {
+        setIsVersionActionPending(false);
+      }
+    },
+    [
+      branchForLeaf,
+      cadState.versions.length,
+      conversation.current_message_leaf_id,
+      conversation.id,
+      queryClient,
+      user?.id,
+    ],
+  );
+
+  const canUndo = useMemo(() => {
+    if (!cadState.current || cadState.versions.length < 2) return false;
+    const anchorIndex = cadState.current.restoredFromKey
+      ? cadState.versions.findIndex(
+          (version) => version.key === cadState.current?.restoredFromKey,
+        )
+      : cadState.versions.length - 1;
+    return anchorIndex > 0;
+  }, [cadState]);
+  const canRedo = redoStack.length > 0;
+
+  const requestVersionRestore = useCallback((version: CadVersion) => {
+    const restore = versionRestoreRef.current;
+    if (!restore) return;
+    void restore(version).catch((error) => {
+      console.error('Version restore failed:', error);
+    });
+  }, []);
+
+  const handleUndo = useCallback(() => {
+    if (!cadState.current || isChatStreaming || isVersionActionPending) return;
+    const anchorIndex = cadState.current.restoredFromKey
+      ? cadState.versions.findIndex(
+          (version) => version.key === cadState.current?.restoredFromKey,
+        )
+      : cadState.versions.length - 1;
+    if (anchorIndex <= 0) return;
+    const target = cadState.versions[anchorIndex - 1];
+    setRedoStack((stack) => [...stack, cadState.current!]);
+    requestVersionRestore(target);
+  }, [
+    cadState,
+    isChatStreaming,
+    isVersionActionPending,
+    requestVersionRestore,
+  ]);
+
+  const handleRedo = useCallback(() => {
+    if (isChatStreaming || isVersionActionPending) return;
+    const target = redoStack.at(-1);
+    if (!target) return;
+    setRedoStack((stack) => stack.slice(0, -1));
+    requestVersionRestore(target);
+  }, [
+    isChatStreaming,
+    isVersionActionPending,
+    redoStack,
+    requestVersionRestore,
+  ]);
+
+  const handleVersionRestoreReady = useCallback(
+    (restore: ((version: CadVersion) => Promise<void>) | null) => {
+      versionRestoreRef.current = restore;
+    },
+    [],
+  );
+
   const handleSelectLeaf = useCallback(
     async (messageId: string) => {
       await updateConversationAsync?.({
@@ -402,6 +581,9 @@ function ConversationEditor() {
 
   const handleToolOutput = useCallback(
     async (messageId: string, nextParts: AppUIMessage['parts']) => {
+      // Any persisted tool result belongs to a new model turn; a redo target
+      // from before that turn is stale.
+      setRedoStack([]);
       await persistAssistantParts({
         conversationId: conversation.id,
         messageId,
@@ -468,13 +650,16 @@ function ConversationEditor() {
   const writeInFlightRef = useRef(false);
 
   // Persist an in-place parameter edit back onto the assistant message's
-  // `tool-build_parametric_model` part so it survives the `key={conversation.id}`
+  // newest parametric tool part so it survives the `key={conversation.id}`
   // remount and a fresh `useMessagesQuery` fetch. Parameters are derived from
   // the artifact code, so writing the updated code is all that's needed — no
-  // schema change. Mirrors `handleToolOutput`: DB write first, then cache, so a
-  // post-stream `['messages']` invalidation refetches the already-edited row
-  // instead of reverting. Reads `dbMessages` live (not a captured snapshot) so
-  // `replaceBuildParametricModelOutput` indexes into the current parts array.
+  // schema change. The helper writes into the tool input for
+  // `build_parametric_model` and into the tool output for structured edits and
+  // restores, matching where the authoritative CAD selector reads. Mirrors
+  // `handleToolOutput`: DB write first, then cache, so a post-stream
+  // `['messages']` invalidation refetches the already-edited row instead of
+  // reverting. Reads `dbMessages` live (not a captured snapshot) so the helper
+  // indexes into the current parts array.
   const persistParameterEdit = useCallback(
     async (
       messageId: string,
@@ -483,7 +668,7 @@ function ConversationEditor() {
     ) => {
       const row = dbMessages.find((message) => message.id === messageId);
       if (!row) return;
-      const nextParts = replaceBuildParametricModelOutput(row.parts, artifact);
+      const nextParts = replaceParametricArtifact(row.parts, artifact);
       // Lazily capture the model's original source the first time a parameter
       // is edited. Before this feature edits never persisted, so a message
       // lacking `originalCode` still holds the model's original in its stored
@@ -712,6 +897,8 @@ function ConversationEditor() {
             onRetry={handleRetry}
             onEdit={handleEdit}
             onRestore={handleRestore}
+            onRestoreVersion={handleRestoreVersion}
+            onVersionRestoreReady={handleVersionRestoreReady}
             onSelectLeaf={handleSelectLeaf}
             branchForLeaf={branchForLeaf}
             onToolOutput={handleToolOutput}
@@ -776,6 +963,14 @@ function ConversationEditor() {
                 ? activePreview.artifact.code
                 : undefined
             }
+            versions={cadState.versions}
+            currentVersionKey={cadState.current?.key}
+            onRestoreVersion={requestVersionRestore}
+            onUndo={handleUndo}
+            onRedo={handleRedo}
+            canUndo={canUndo}
+            canRedo={canRedo}
+            versionActionsDisabled={isVersionActionPending || isChatStreaming}
           />
         </div>
       }
@@ -790,6 +985,14 @@ function ConversationEditor() {
               ? activePreview.artifact.code
               : undefined
           }
+          versions={cadState.versions}
+          currentVersionKey={cadState.current?.key}
+          onRestoreVersion={requestVersionRestore}
+          onUndo={handleUndo}
+          onRedo={handleRedo}
+          canUndo={canUndo}
+          canRedo={canRedo}
+          versionActionsDisabled={isVersionActionPending || isChatStreaming}
         />
       }
     />
@@ -833,6 +1036,17 @@ type LatestPreview =
   | null;
 
 function findLatestPreview(messages: AppUIMessage[]): LatestPreview {
+  // Success-only current model: ignore pending and failed builds so the
+  // preview keeps the last validated artifact.
+  const cad = selectCadState(messages).current;
+  if (cad) {
+    return {
+      type: 'artifact',
+      messageId: cad.messageId,
+      artifact: cad.artifact,
+    };
+  }
+
   for (
     let messageIndex = messages.length - 1;
     messageIndex >= 0;
@@ -845,17 +1059,6 @@ function findLatestPreview(messages: AppUIMessage[]): LatestPreview {
       partIndex -= 1
     ) {
       const part = message.parts[partIndex];
-      if (
-        part.type === 'tool-build_parametric_model' &&
-        part.state !== 'input-streaming' &&
-        isParametricArtifact(part.input)
-      ) {
-        return {
-          type: 'artifact',
-          messageId: message.id,
-          artifact: part.input,
-        };
-      }
       if (
         part.type === 'tool-create_mesh' &&
         part.state === 'output-available'

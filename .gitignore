@@ -33,3 +33,6 @@ dist-ssr
 # other secret files
 .env.local
 .env.langfuse
+
+# generated project report (kept locally, not part of the application)
+/report/

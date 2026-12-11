@@ -118,3 +118,24 @@ export function downloadDXFFile(
     mimeType: 'application/dxf',
   });
 }
+
+/**
+ * Downloads a STEP (AP214) file reconstructed from the mesh.
+ *
+ * The content is the STEP text returned by the reconstruction worker.
+ */
+export function downloadSTEPFile(
+  step: string,
+  currentMessage?: Message | null,
+): void {
+  const filename = generateDownloadFilename({
+    currentMessage,
+    extension: 'step',
+  });
+
+  downloadFile({
+    content: step,
+    filename,
+    mimeType: 'application/step',
+  });
+}

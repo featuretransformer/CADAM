@@ -27,6 +27,7 @@ import {
   CollapsibleTrigger,
 } from '@/components/ui/collapsible';
 import { ParameterInput } from '@/components/parameter/ParameterInput';
+import { VersionHistory } from '@/components/parameter/VersionHistory';
 import {
   validateParameterValue,
   isColorParameter,
@@ -38,6 +39,8 @@ import {
 } from '@/utils/downloadUtils';
 import type { DxfExporter } from '@/utils/downloadUtils';
 import { useToast } from '@/hooks/use-toast';
+import { useStepExport } from '@/hooks/useStepExport';
+import type { CadVersion } from '@shared/cadState';
 
 interface ParameterSectionProps {
   parameters: Parameter[];
@@ -45,9 +48,17 @@ interface ParameterSectionProps {
   currentOutput?: Blob;
   dxfExporter?: DxfExporter | null;
   code?: string;
+  versions?: CadVersion[];
+  currentVersionKey?: string;
+  onRestoreVersion?: (version: CadVersion) => void;
+  onUndo?: () => void;
+  onRedo?: () => void;
+  canUndo?: boolean;
+  canRedo?: boolean;
+  versionActionsDisabled?: boolean;
 }
 
-type DownloadFormat = 'stl' | 'scad' | 'dxf';
+type DownloadFormat = 'stl' | 'step' | 'scad' | 'dxf';
 
 export function ParameterSection({
   parameters,
@@ -55,10 +66,19 @@ export function ParameterSection({
   currentOutput,
   dxfExporter,
   code,
+  versions,
+  currentVersionKey,
+  onRestoreVersion,
+  onUndo,
+  onRedo,
+  canUndo = false,
+  canRedo = false,
+  versionActionsDisabled = false,
 }: ParameterSectionProps) {
   const { toast } = useToast();
   const [selectedFormat, setSelectedFormat] = useState<DownloadFormat>('stl');
   const [isExporting, setIsExporting] = useState(false);
+  const stepExport = useStepExport(currentOutput);
 
   // Split params into the main list (non-color, shown by default) and a
   // collapsible Colors group below it. Keeps the dimensions the user
@@ -171,14 +191,17 @@ export function ParameterSection({
   // Per-format dispatch tables — each supported format is a single line in each map.
   const downloadHandlers: Record<DownloadFormat, () => void | Promise<void>> = {
     stl: handleDownloadSTL,
+    step: () => stepExport.exportStep(),
     scad: handleDownloadOpenSCAD,
     dxf: handleDownloadDXF,
   };
   const formatAvailable: Record<DownloadFormat, boolean> = {
     stl: !!currentOutput,
+    step: !!currentOutput && !stepExport.isExporting,
     scad: !!code,
     dxf: !!dxfExporter && !isExporting,
   };
+  const isBusy = isExporting || stepExport.isExporting;
 
   const handleDownload = async () => {
     await downloadHandlers[selectedFormat]();
@@ -195,29 +218,43 @@ export function ParameterSection({
             Parameters
           </span>
         </div>
-        <TooltipProvider>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
-                variant="ghost"
-                className="h-8 w-8 rounded-full p-0 text-adam-text-primary transition-colors [@media(hover:hover)]:hover:bg-adam-neutral-950 [@media(hover:hover)]:hover:text-adam-neutral-10"
-                disabled={parameters.length === 0}
-                onClick={() => {
-                  const newParameters = parameters.map((param) => ({
-                    ...param,
-                    value: param.defaultValue,
-                  }));
-                  onParameterChange(newParameters);
-                }}
-              >
-                <RefreshCcw className="h-4 w-4" />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent>
-              <p>Reset all parameters</p>
-            </TooltipContent>
-          </Tooltip>
-        </TooltipProvider>
+        <div className="flex items-center gap-1">
+          {versions && onRestoreVersion && onUndo && onRedo && (
+            <VersionHistory
+              versions={versions}
+              currentKey={currentVersionKey}
+              onRestore={onRestoreVersion}
+              onUndo={onUndo}
+              onRedo={onRedo}
+              canUndo={canUndo}
+              canRedo={canRedo}
+              disabled={versionActionsDisabled}
+            />
+          )}
+          <TooltipProvider>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant="ghost"
+                  className="h-8 w-8 rounded-full p-0 text-adam-text-primary transition-colors [@media(hover:hover)]:hover:bg-adam-neutral-950 [@media(hover:hover)]:hover:text-adam-neutral-10"
+                  disabled={parameters.length === 0}
+                  onClick={() => {
+                    const newParameters = parameters.map((param) => ({
+                      ...param,
+                      value: param.defaultValue,
+                    }));
+                    onParameterChange(newParameters);
+                  }}
+                >
+                  <RefreshCcw className="h-4 w-4" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>
+                <p>Reset all parameters</p>
+              </TooltipContent>
+            </Tooltip>
+          </TooltipProvider>
+        </div>
       </div>
       <div className="flex h-[calc(100%-3.5rem)] flex-col justify-between overflow-hidden">
         <ScrollArea className="flex-1 px-6 py-6">
@@ -301,7 +338,7 @@ export function ParameterSection({
               aria-label={`download ${selectedFormat.toUpperCase()} file`}
               className="h-12 flex-1 rounded-r-none bg-adam-neutral-50 text-adam-neutral-800 hover:bg-adam-neutral-100 hover:text-adam-neutral-900"
             >
-              {isExporting ? (
+              {isBusy ? (
                 <Loader2 className="mr-2 h-4 w-4 animate-spin" />
               ) : (
                 <Download className="mr-2 h-4 w-4" />
@@ -330,6 +367,16 @@ export function ParameterSection({
                   <span className="text-sm">.STL</span>
                   <span className="ml-3 text-xs text-adam-text-primary/60">
                     3D Printing
+                  </span>
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  onClick={() => setSelectedFormat('step')}
+                  disabled={!formatAvailable.step}
+                  className="cursor-pointer text-adam-text-primary"
+                >
+                  <span className="text-sm">.STEP</span>
+                  <span className="ml-3 text-xs text-adam-text-primary/60">
+                    Editable solid (beta)
                   </span>
                 </DropdownMenuItem>
                 <DropdownMenuItem

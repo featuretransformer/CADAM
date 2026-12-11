@@ -44,13 +44,52 @@ export const ssoManaged = Boolean(ssoProvider && accountUrl);
 // for a self-hoster). undefined when SSO isn't managing the profile.
 export function ssoClaims(user: User | null) {
   if (!ssoManaged || !user) return undefined;
-  return user.identities?.find((i) => i.provider === ssoProvider)?.identity_data;
+  return user.identities?.find((i) => i.provider === ssoProvider)
+    ?.identity_data;
 }
 
 // Fallback values keep the client constructable so imports don't throw
 // when env vars are missing. The app should gate on isSupabaseConfigMissing
 // and avoid making real requests in this state.
-const supabaseUrl = rawSupabaseUrl || 'http://localhost';
-const supabaseKey = rawSupabaseKey || 'public-anon-key';
+export const supabaseUrl = rawSupabaseUrl || 'http://localhost';
+export const supabaseAnonKey = rawSupabaseKey || 'public-anon-key';
 
-export const supabase = createClient<Database>(supabaseUrl, supabaseKey);
+export const supabase = createClient<Database>(supabaseUrl, supabaseAnonKey);
+
+let googleProviderEnabled: Promise<boolean> | undefined;
+
+/**
+ * Whether the Supabase project has the Google OAuth provider enabled.
+ *
+ * The auth settings endpoint is public. We check it before starting OAuth so
+ * a disabled provider fails with a readable message instead of navigating the
+ * user away to Supabase's raw 400 JSON page. Cached for the page's lifetime.
+ */
+export function isGoogleProviderEnabled(): Promise<boolean> {
+  if (!rawSupabaseUrl || !rawSupabaseKey) {
+    return Promise.resolve(false);
+  }
+
+  googleProviderEnabled ??= fetch(`${supabaseUrl}/auth/v1/settings`, {
+    headers: {
+      apikey: supabaseAnonKey,
+      Authorization: `Bearer ${supabaseAnonKey}`,
+    },
+  })
+    .then(async (response) => {
+      if (!response.ok) {
+        throw new Error(`Auth settings request failed (${response.status})`);
+      }
+      const settings = (await response.json()) as {
+        external?: Record<string, boolean>;
+      };
+      return Boolean(settings.external?.google);
+    })
+    .catch(() => {
+      // Don't cache a transient network/server failure: retry on next click.
+      googleProviderEnabled = undefined;
+      return false;
+    });
+
+  return googleProviderEnabled;
+}

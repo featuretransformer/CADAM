@@ -51,7 +51,9 @@ export function PromptView() {
 
   const [type, setType] = useState<'parametric' | 'creative'>('parametric');
 
-  const [model, setModel] = useState<Model>('google/gemini-3.8-flash');
+  const [model, setModel] = useState<Model>(
+    'nvidia/nemotron-3.5-super-vl:free',
+  );
 
   const handleTypeChange = (newType: 'parametric' | 'creative') => {
     setType(newType);
@@ -59,7 +61,7 @@ export function PromptView() {
     if (newType === 'creative') {
       setModel('quality');
     } else {
-      setModel('google/gemini-3.8-flash');
+      setModel('nvidia/nemotron-3.5-super-vl:free');
     }
   };
 

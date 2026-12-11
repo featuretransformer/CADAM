@@ -170,6 +170,61 @@ export function replaceBuildParametricModelOutput(
   });
 }
 
+/**
+ * Replace the artifact carried by the newest parametric tool part.
+ *
+ * `build_parametric_model` stores its artifact in the tool *input* (the model
+ * authors it), while `modify_parametric_parameters` and
+ * `restore_cad_version` return it in the tool *output*. Manual parameter-panel
+ * edits have to persist into whichever part produced the current version,
+ * otherwise a slider edit on a structured-edit or restored version would be
+ * lost on reload (the authoritative selector reads the output artifact).
+ */
+export function replaceParametricArtifact(
+  parts: unknown,
+  artifact: ParametricArtifact,
+): AppUIMessage['parts'] {
+  const parametricParts = asParametricParts(parts);
+  let targetIndex = -1;
+  for (let index = parametricParts.length - 1; index >= 0; index -= 1) {
+    const part = parametricParts[index];
+    if (
+      (part.type === 'tool-build_parametric_model' ||
+        part.type === 'tool-modify_parametric_parameters' ||
+        part.type === 'tool-restore_cad_version') &&
+      part.state !== 'input-streaming'
+    ) {
+      targetIndex = index;
+      break;
+    }
+  }
+
+  return parametricParts.map((part, index) => {
+    if (index !== targetIndex) return part;
+
+    if (
+      part.type === 'tool-build_parametric_model' &&
+      part.state !== 'input-streaming'
+    ) {
+      return { ...part, input: artifact };
+    }
+
+    if (
+      (part.type === 'tool-modify_parametric_parameters' ||
+        part.type === 'tool-restore_cad_version') &&
+      part.state === 'output-available'
+    ) {
+      const output = part.output as Record<string, unknown>;
+      return {
+        ...part,
+        output: { ...output, artifact },
+      } as AppUIMessage['parts'][number];
+    }
+
+    return part;
+  });
+}
+
 export function isParametricArtifact(
   value: unknown,
 ): value is ParametricArtifact {

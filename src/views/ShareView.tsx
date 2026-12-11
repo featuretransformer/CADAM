@@ -10,8 +10,8 @@ import { messageRowToChatMessage } from '@/lib/aiMessages';
 import { supabase } from '@/lib/supabase';
 import { updateParameter } from '@/lib/utils';
 import parseParameters from '@shared/parseParameters';
+import { selectCadState } from '@shared/cadState';
 import type { AppUIMessage } from '@shared/chatAi';
-import { isParametricArtifact } from '@shared/parametricParts';
 import Tree from '@shared/Tree';
 import type {
   Conversation,
@@ -150,7 +150,7 @@ function ConversationShare({ conversation, messages }: ConversationShareProps) {
     if (!latest) return;
     const key =
       latest.type === 'artifact'
-        ? `artifact:${latest.messageId}:${latest.artifact.code.length}`
+        ? `artifact:${latest.key}`
         : `mesh:${latest.messageId}:${latest.meshId}`;
     if (lastAutoAppliedPreviewKeyRef.current === key) return;
     lastAutoAppliedPreviewKeyRef.current = key;
@@ -331,13 +331,28 @@ function ConversationShare({ conversation, messages }: ConversationShareProps) {
 }
 
 type LatestPreview =
-  | { type: 'artifact'; messageId: string; artifact: ParametricArtifact }
+  | {
+      type: 'artifact';
+      messageId: string;
+      artifact: ParametricArtifact;
+      key: string;
+    }
   | { type: 'mesh'; messageId: string; meshId: string }
   | null;
 
-function findLatestPreview(
-  messages: { id: string; parts: AppUIMessage['parts'] }[],
-): LatestPreview {
+function findLatestPreview(messages: AppUIMessage[]): LatestPreview {
+  // Success-only, same selector as the editor: never publish or preview a
+  // failed/pending build.
+  const cad = selectCadState(messages).current;
+  if (cad) {
+    return {
+      type: 'artifact',
+      messageId: cad.messageId,
+      artifact: cad.artifact,
+      key: cad.key,
+    };
+  }
+
   for (
     let messageIndex = messages.length - 1;
     messageIndex >= 0;
@@ -350,17 +365,6 @@ function findLatestPreview(
       partIndex -= 1
     ) {
       const part = message.parts[partIndex];
-      if (
-        part.type === 'tool-build_parametric_model' &&
-        part.state !== 'input-streaming' &&
-        isParametricArtifact(part.input)
-      ) {
-        return {
-          type: 'artifact',
-          messageId: message.id,
-          artifact: part.input,
-        };
-      }
       if (
         part.type === 'tool-create_mesh' &&
         part.state === 'output-available'

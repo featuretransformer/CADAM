@@ -29,10 +29,14 @@ import {
 } from 'ai';
 import Tree from '@shared/Tree';
 import { isParametricArtifact } from '@shared/parametricParts';
+import { selectCadState } from '@shared/cadState';
+import type { CadVersion } from '@shared/cadState';
+import { updateParameter } from '@/lib/utils';
 import type {
   Conversation,
   Message,
   Model,
+  Parameter,
   ParametricArtifact,
 } from '@shared/types';
 import { useQueryClient } from '@tanstack/react-query';
@@ -62,6 +66,20 @@ interface ChatSessionProps {
     parts: AppUIMessage['parts'],
   ) => Promise<{ newUserMessageId: string; parentPath: AppUIMessage[] }>;
   onRestore: (assistant: ChatMessage) => Promise<{ newBranch: AppUIMessage[] }>;
+  /**
+   * Insert a version-restore message into the tree and return the resulting
+   * branch plus the artifact to show. Routed through ChatSession so the
+   * in-memory `chat.messages` reflects the new assistant row immediately.
+   */
+  onRestoreVersion: (version: CadVersion) => Promise<{
+    newBranch: AppUIMessage[];
+    artifact: ParametricArtifact;
+    messageId: string;
+  }>;
+  /** Lets the parent's version panel call the restore handler above. */
+  onVersionRestoreReady?: (
+    restore: ((version: CadVersion) => Promise<void>) | null,
+  ) => void;
   onSelectLeaf: (messageId: string) => Promise<void>;
   /** Pure tree walker — closes over the parent's `dbTree`. */
   branchForLeaf: (leafId: string) => AppUIMessage[];
@@ -111,7 +129,12 @@ function lastAssistantMessageIsCompleteWithParametricBuild({
     .filter(isToolMessagePart);
 
   return (
-    toolParts.some((part) => part.type === 'tool-build_parametric_model') &&
+    toolParts.some(
+      (part) =>
+        part.type === 'tool-build_parametric_model' ||
+        part.type === 'tool-modify_parametric_parameters' ||
+        part.type === 'tool-restore_cad_version',
+    ) &&
     !toolParts.some((part) => part.type === 'tool-answer_user') &&
     toolParts.every(
       (part) =>
@@ -124,6 +147,96 @@ function answerUserInput(input: unknown): { message: string } | null {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
   const message = (input as { message?: unknown }).message;
   return typeof message === 'string' && message.trim() ? { message } : null;
+}
+
+type ParameterChange = {
+  name: string;
+  value: string | number | boolean;
+};
+
+function parameterChangesInput(
+  input: unknown,
+): { changes: ParameterChange[] } | null {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
+  const changes = (input as { changes?: unknown }).changes;
+  if (!Array.isArray(changes) || changes.length === 0) return null;
+
+  const parsed: ParameterChange[] = [];
+  for (const change of changes) {
+    if (!change || typeof change !== 'object' || Array.isArray(change)) {
+      return null;
+    }
+    const name = (change as { name?: unknown }).name;
+    const value = (change as { value?: unknown }).value;
+    if (typeof name !== 'string' || !name.trim()) return null;
+    if (
+      typeof value !== 'string' &&
+      typeof value !== 'number' &&
+      typeof value !== 'boolean'
+    ) {
+      return null;
+    }
+    if (typeof value === 'number' && !Number.isFinite(value)) return null;
+    parsed.push({ name: name.trim(), value });
+  }
+  return { changes: parsed };
+}
+
+function restoreVersionInput(input: unknown): { version?: string } {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return {};
+  const version = (input as { version?: unknown }).version;
+  return typeof version === 'string' && version.trim()
+    ? { version: version.trim() }
+    : {};
+}
+
+/**
+ * Type-check one structured parameter change against the parsed parameter.
+ * Returns an error message, or null when the value is valid.
+ */
+function parameterChangeError(
+  parameter: Parameter,
+  value: string | number | boolean,
+): string | null {
+  if (parameter.type?.endsWith('[]')) {
+    return `"${parameter.name}" is an array parameter; use build_parametric_model to change it.`;
+  }
+
+  if (
+    parameter.type === 'number' ||
+    (!parameter.type && typeof parameter.value === 'number')
+  ) {
+    return typeof value === 'number' && Number.isFinite(value)
+      ? null
+      : `"${parameter.name}" expects a number.`;
+  }
+
+  if (
+    parameter.type === 'boolean' ||
+    (!parameter.type && typeof parameter.value === 'boolean')
+  ) {
+    return typeof value === 'boolean'
+      ? null
+      : `"${parameter.name}" expects true or false.`;
+  }
+
+  if (
+    parameter.type === 'string' ||
+    (!parameter.type && typeof parameter.value === 'string')
+  ) {
+    if (typeof value !== 'string') {
+      return `"${parameter.name}" expects a string.`;
+    }
+    if (parameter.options?.length) {
+      const allowed = parameter.options.map((option) => String(option.value));
+      if (!allowed.includes(value)) {
+        return `"${parameter.name}" must be one of: ${allowed.join(', ')}.`;
+      }
+    }
+    return null;
+  }
+
+  return `Parameter "${parameter.name}" has an unsupported type for a structured edit.`;
 }
 
 /**
@@ -149,6 +262,8 @@ export function ChatSession({
   onRetry,
   onEdit,
   onRestore,
+  onRestoreVersion,
+  onVersionRestoreReady,
   onSelectLeaf,
   branchForLeaf,
   onToolOutput,
@@ -255,6 +370,8 @@ export function ChatSession({
     }) => {
       if (
         toolCall.toolName !== 'build_parametric_model' &&
+        toolCall.toolName !== 'modify_parametric_parameters' &&
+        toolCall.toolName !== 'restore_cad_version' &&
         toolCall.toolName !== 'answer_user'
       ) {
         return;
@@ -381,7 +498,8 @@ export function ChatSession({
         if (!assistant) return null;
         return assistant.parts.map((existing) => {
           if (
-            existing.type === 'tool-build_parametric_model' &&
+            existing.type.startsWith('tool-') &&
+            'toolCallId' in existing &&
             existing.toolCallId === toolCall.toolCallId
           ) {
             // Carry forward `callProviderMetadata` from the model-emitted
@@ -421,12 +539,12 @@ export function ChatSession({
       const finishWithError = async (errorText: string) => {
         if (assistant) {
           const errorPart = {
-            type: 'tool-build_parametric_model',
+            type: `tool-${toolCall.toolName}`,
             toolCallId: toolCall.toolCallId,
             state: 'output-error',
             input: toolCall.input,
             errorText,
-          } as AppUIMessage['parts'][number];
+          } as unknown as AppUIMessage['parts'][number];
           const nextParts = buildNextParts(errorPart);
           if (nextParts) {
             try {
@@ -438,11 +556,266 @@ export function ChatSession({
         }
         chat.addToolOutput({
           state: 'output-error',
-          tool: 'build_parametric_model',
+          tool: toolCall.toolName as never,
           toolCallId: toolCall.toolCallId,
           errorText,
         });
       };
+
+      const liveMessages = (
+        chat.messages.length > 0 ? chat.messages : messagesRef.current
+      ) as AppUIMessage[];
+      const cadState = selectCadState(liveMessages);
+
+      if (toolCall.toolName === 'modify_parametric_parameters') {
+        const parsed = parameterChangesInput(toolCall.input);
+        if (!parsed) {
+          await finishWithError(
+            'Structured edit input was invalid. Expected { changes: [{ name, value }] } with at least one scalar change.',
+          );
+          return;
+        }
+        if (!cadState.current) {
+          await finishWithError(
+            'There is no successful current CAD model to edit. Call build_parametric_model first.',
+          );
+          return;
+        }
+
+        const available = cadState.parameters
+          .map((parameter) => parameter.name)
+          .join(', ');
+        const errors: string[] = [];
+        for (const change of parsed.changes) {
+          const parameter = cadState.parameters.find(
+            (candidate) => candidate.name === change.name,
+          );
+          if (!parameter) {
+            errors.push(
+              `Unknown parameter "${change.name}".${
+                available
+                  ? ` Available parameters: ${available}.`
+                  : ' This model exposes no editable parameters; use build_parametric_model.'
+              }`,
+            );
+            continue;
+          }
+          const typeError = parameterChangeError(parameter, change.value);
+          if (typeError) errors.push(typeError);
+        }
+        if (errors.length > 0) {
+          await finishWithError(
+            `Parameter edit rejected; the previous model is unchanged.\n${errors.join('\n')}`,
+          );
+          return;
+        }
+
+        let nextCode = cadState.current.artifact.code;
+        const applied: Array<{
+          name: string;
+          previousValue: string | number | boolean;
+          value: string | number | boolean;
+        }> = [];
+
+        for (const change of parsed.changes) {
+          const parameter = cadState.parameters.find(
+            (candidate) => candidate.name === change.name,
+          );
+          if (!parameter) continue;
+          const updatedCode = updateParameter(nextCode, {
+            ...parameter,
+            value: change.value as Parameter['value'],
+          });
+          if (
+            updatedCode === nextCode &&
+            JSON.stringify(parameter.value) !== JSON.stringify(change.value)
+          ) {
+            await finishWithError(
+              `Could not rewrite parameter "${change.name}" in this model's source. Use build_parametric_model to change it.`,
+            );
+            return;
+          }
+          nextCode = updatedCode;
+          applied.push({
+            name: parameter.name,
+            previousValue: parameter.value as string | number | boolean,
+            value: change.value,
+          });
+        }
+
+        if (applied.length === 0) {
+          await finishWithError(
+            'No parameter changes were applied. Use build_parametric_model instead.',
+          );
+          return;
+        }
+
+        try {
+          await previewScadColoredViaToolWorker(nextCode);
+        } catch (error) {
+          await finishWithError(
+            `Parameter edit compilation failed; the previous model is unchanged.\n${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
+          return;
+        }
+
+        const artifact: ParametricArtifact = {
+          ...cadState.current.artifact,
+          version: `v${cadState.versions.length + 1}`,
+          code: nextCode,
+        };
+        const summary = applied
+          .map(
+            (change) =>
+              `${change.name}: ${change.previousValue} → ${change.value}`,
+          )
+          .join(', ');
+        const output = {
+          status: 'success' as const,
+          message: `Applied ${summary}. Compilation succeeded; the viewport and parameter values now reflect this edit. Call answer_user with a short confirmation.`,
+          artifact,
+          applied,
+        };
+        const successPart = {
+          type: 'tool-modify_parametric_parameters',
+          toolCallId: toolCall.toolCallId,
+          state: 'output-available',
+          input: toolCall.input,
+          output,
+        } as AppUIMessage['parts'][number];
+        const nextParts = buildNextParts(successPart);
+
+        if (assistant) onViewArtifact(artifact, assistant.id);
+        if (nextParts && assistant) {
+          try {
+            await onToolOutput(assistant.id, nextParts);
+          } catch (persistError) {
+            console.warn('Failed to persist parameter edit:', persistError);
+            persistFailedRef.current = true;
+            toast({
+              title: "Couldn't save this edit",
+              description:
+                'The updated model is shown but was not saved, so Adam paused. Please retry.',
+              variant: 'destructive',
+            });
+          }
+        }
+        chat.addToolOutput({
+          tool: 'modify_parametric_parameters',
+          toolCallId: toolCall.toolCallId,
+          output,
+        });
+        return;
+      }
+
+      if (toolCall.toolName === 'restore_cad_version') {
+        if (!cadState.current) {
+          await finishWithError('There is no successful CAD model to restore.');
+          return;
+        }
+
+        const requested = restoreVersionInput(toolCall.input).version;
+        const normalized = requested?.toLowerCase();
+        const isPrevious =
+          !normalized ||
+          normalized === 'previous' ||
+          normalized === 'last' ||
+          normalized === 'undo';
+
+        let target: (typeof cadState.versions)[number] | undefined;
+        if (isPrevious) {
+          // If the current version is itself a restore copy, step back from
+          // the version it restored rather than from the copy.
+          const anchorIndex = cadState.current.restoredFromKey
+            ? cadState.versions.findIndex(
+                (version) => version.key === cadState.current?.restoredFromKey,
+              )
+            : cadState.versions.length - 1;
+          if (anchorIndex > 0) {
+            target = cadState.versions[anchorIndex - 1];
+          }
+        } else {
+          target = cadState.versions.find(
+            (version) =>
+              version.label.toLowerCase() === normalized ||
+              version.key === requested,
+          );
+        }
+
+        if (!target) {
+          await finishWithError(
+            `Could not find that version.${
+              cadState.versions.length > 1
+                ? ` Available versions: ${cadState.versions
+                    .map((version) => version.label)
+                    .join(', ')}.`
+                : ' There is no earlier version to restore.'
+            }`,
+          );
+          return;
+        }
+        if (target.key === cadState.current.key) {
+          await finishWithError(
+            `${target.label} is already the current version.`,
+          );
+          return;
+        }
+
+        try {
+          await previewScadColoredViaToolWorker(target.artifact.code);
+        } catch (error) {
+          await finishWithError(
+            `Restore of ${target.label} failed to compile; the current model is unchanged.\n${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
+          return;
+        }
+
+        const artifact: ParametricArtifact = {
+          ...target.artifact,
+          version: `v${cadState.versions.length + 1}`,
+        };
+        const output = {
+          status: 'success' as const,
+          message: `Restored ${target.label} (${target.artifact.title}). Compilation succeeded; the viewport now shows the restored model. Call answer_user with a short confirmation.`,
+          artifact,
+          restoredFrom: target.label,
+          restoredFromKey: target.key,
+        };
+        const successPart = {
+          type: 'tool-restore_cad_version',
+          toolCallId: toolCall.toolCallId,
+          state: 'output-available',
+          input: toolCall.input,
+          output,
+        } as AppUIMessage['parts'][number];
+        const nextParts = buildNextParts(successPart);
+
+        if (assistant) onViewArtifact(artifact, assistant.id);
+        if (nextParts && assistant) {
+          try {
+            await onToolOutput(assistant.id, nextParts);
+          } catch (persistError) {
+            console.warn('Failed to persist version restore:', persistError);
+            persistFailedRef.current = true;
+            toast({
+              title: "Couldn't save this restore",
+              description:
+                'The restored model is shown but was not saved, so Adam paused. Please retry.',
+              variant: 'destructive',
+            });
+          }
+        }
+        chat.addToolOutput({
+          tool: 'restore_cad_version',
+          toolCallId: toolCall.toolCallId,
+          output,
+        });
+        return;
+      }
 
       const input = isParametricArtifact(toolCall.input)
         ? toolCall.input
@@ -735,6 +1108,24 @@ export function ChatSession({
 
   const isLoading = status === 'submitted' || status === 'streaming';
 
+  // Version restore lives in the parameter panel (outside this component),
+  // but the in-memory Chat instance is owned here. Expose a handler that
+  // persists through the parent, then reseeds `chat.messages` with the new
+  // branch so the chat and viewport agree immediately.
+  const handleRestoreVersion = useCallback(
+    async (version: CadVersion) => {
+      const result = await onRestoreVersion(version);
+      setMessages(result.newBranch);
+      onViewArtifact(result.artifact, result.messageId);
+    },
+    [onRestoreVersion, onViewArtifact, setMessages],
+  );
+
+  useEffect(() => {
+    onVersionRestoreReady?.(handleRestoreVersion);
+    return () => onVersionRestoreReady?.(null);
+  }, [handleRestoreVersion, onVersionRestoreReady]);
+
   useEffect(() => {
     onLoadingChange?.(isLoading);
   }, [isLoading, onLoadingChange]);
@@ -799,7 +1190,7 @@ export function ChatSession({
     if (!preview) return;
     const key =
       preview.type === 'artifact'
-        ? `artifact:${preview.messageId}:${preview.artifact.code.length}`
+        ? `artifact:${preview.key}`
         : `mesh:${preview.messageId}:${preview.meshId}`;
     if (lastAutoAppliedPreviewKeyRef.current === key) return;
     lastAutoAppliedPreviewKeyRef.current = key;
@@ -995,11 +1386,29 @@ export function ChatSession({
 }
 
 type LatestPreview =
-  | { type: 'artifact'; messageId: string; artifact: ParametricArtifact }
+  | {
+      type: 'artifact';
+      messageId: string;
+      artifact: ParametricArtifact;
+      key: string;
+    }
   | { type: 'mesh'; messageId: string; meshId: string }
   | null;
 
 function findLatestPreview(messages: AppUIMessage[]): LatestPreview {
+  // Success-only: the authoritative current model is the last artifact whose
+  // build compiled and returned `status: 'success'`. Pending and failed builds
+  // are ignored so the viewport keeps the last good model.
+  const cad = selectCadState(messages).current;
+  if (cad) {
+    return {
+      type: 'artifact',
+      messageId: cad.messageId,
+      artifact: cad.artifact,
+      key: cad.key,
+    };
+  }
+
   for (
     let messageIndex = messages.length - 1;
     messageIndex >= 0;
@@ -1012,17 +1421,6 @@ function findLatestPreview(messages: AppUIMessage[]): LatestPreview {
       partIndex -= 1
     ) {
       const part = message.parts[partIndex];
-      if (
-        part.type === 'tool-build_parametric_model' &&
-        part.state !== 'input-streaming' &&
-        isParametricArtifact(part.input)
-      ) {
-        return {
-          type: 'artifact',
-          messageId: message.id,
-          artifact: part.input,
-        };
-      }
       if (
         part.type === 'tool-create_mesh' &&
         part.state === 'output-available'

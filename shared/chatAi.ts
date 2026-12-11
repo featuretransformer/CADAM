@@ -35,6 +35,61 @@ export const parametricCompileOutputSchema = z.object({
     .optional(),
 });
 
+/**
+ * Scalar parameter values accepted by the structured-edit tool. Array-valued
+ * parameters (e.g. vector parameters) intentionally require a full rebuild:
+ * the model would otherwise have to invent an array shape that the existing
+ * code may not expect.
+ */
+export const parametricParameterValueSchema = z.union([
+  z.string(),
+  z.number(),
+  z.boolean(),
+]);
+
+export const modifyParametricParametersInputSchema = z.object({
+  changes: z
+    .array(
+      z.object({
+        name: z.string().min(1),
+        value: parametricParameterValueSchema,
+      }),
+    )
+    .min(1)
+    .max(24),
+  summary: z.string().optional(),
+});
+
+export const modifyParametricParametersOutputSchema = z.object({
+  status: z.literal('success'),
+  message: z.string(),
+  artifact: parametricArtifactSchema,
+  applied: z.array(
+    z.object({
+      name: z.string(),
+      previousValue: parametricParameterValueSchema,
+      value: parametricParameterValueSchema,
+    }),
+  ),
+});
+
+export const restoreCadVersionInputSchema = z.object({
+  // A version label such as "v2", or omitted to restore the version before
+  // the current one. Labels are positional, so they stay stable even when
+  // the artifact's own `version` field is stale.
+  version: z.string().optional(),
+});
+
+export const restoreCadVersionOutputSchema = z.object({
+  status: z.literal('success'),
+  message: z.string(),
+  artifact: parametricArtifactSchema,
+  restoredFrom: z.string(),
+  // Stable CadVersion key of the restored version. Opaque to the model; the
+  // client uses it to make undo step past restore copies.
+  restoredFromKey: z.string().optional(),
+});
+
 export const answerUserSchema = z.object({
   message: z.string().min(1),
 });
@@ -45,6 +100,18 @@ export const chatTools = {
       'Create or update the complete OpenSCAD CAD artifact. After the browser compiles it, inspect the returned multi-view preview sheet and call this tool again if the model needs another revision.',
     inputSchema: parametricArtifactSchema,
     outputSchema: parametricCompileOutputSchema,
+  }),
+  modify_parametric_parameters: tool({
+    description:
+      'Change one or more named parameters on the current CAD model without regenerating its geometry. Use this for simple value changes that map to an existing parameter (dimensions, hole diameters, counts, colors, booleans). The browser validates names and types, rewrites the live OpenSCAD source, compiles it, and only commits the result on success. Use build_parametric_model instead for new geometry, fillets/chamfers, added features, or any change no existing parameter covers.',
+    inputSchema: modifyParametricParametersInputSchema,
+    outputSchema: modifyParametricParametersOutputSchema,
+  }),
+  restore_cad_version: tool({
+    description:
+      'Restore an earlier successful CAD version as the new current version. Use when the user asks to undo the last change, roll back, or restore a specific previous version. This appends a new version instead of rewriting history.',
+    inputSchema: restoreCadVersionInputSchema,
+    outputSchema: restoreCadVersionOutputSchema,
   }),
   answer_user: tool({
     description:
@@ -131,6 +198,11 @@ export type AppUIMessage = UIMessage<
     // model's context, no migration, and no storage cost on the (common)
     // never-edited artifacts.
     originalCode?: string;
+    // Set on an assistant message inserted by the version-history restore
+    // action. Points at the CadVersion key (`messageId:toolCallId`) whose
+    // artifact was copied. Undo uses this to walk past restore copies to the
+    // version that logically preceded the restored one.
+    cadRestoreSource?: string;
   },
   AppDataTypes,
   AppTools

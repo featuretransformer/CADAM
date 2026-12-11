@@ -301,6 +301,15 @@ export const PARAMETRIC_MODELS: ModelConfig[] = [
     supportsVision: true,
   },
   {
+    id: 'nvidia/nemotron-3.5-super-vl:free',
+    name: 'Nemotron 3.5 Super VL (Free)',
+    description: 'Free OpenRouter vision model for local development',
+    provider: 'NVIDIA',
+    supportsTools: true,
+    supportsThinking: false,
+    supportsVision: true,
+  },
+  {
     id: 'x-ai/grok-4.7',
     name: 'Grok 4.7',
     description: 'Latest xAI model with frontier coding and STEM performance',

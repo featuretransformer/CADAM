@@ -15,6 +15,22 @@ interface AuthGuardProps {
   children: React.ReactNode;
 }
 
+/**
+ * Routes that render the signed-out experience themselves. The guard is
+ * mounted above them, so without this list an unauthenticated visit to
+ * `/signin` would redirect to `/signin?redirect=/signin?redirect=…` on every
+ * pass — the URL grows without bound and React throws "Maximum update depth
+ * exceeded". Let these pages render instead.
+ */
+const AUTH_ROUTE_PATHS = new Set([
+  '/signin',
+  '/signup',
+  '/signup-email',
+  '/update-password',
+  '/reset-password',
+  '/confirm-email',
+]);
+
 export function AuthGuard({ children }: AuthGuardProps) {
   const { session, user, isLoading } = useAuth();
   const navigate = useNavigate();
@@ -25,6 +41,8 @@ export function AuthGuard({ children }: AuthGuardProps) {
 
   useEffect(() => {
     if (!isLoading && !session && !user) {
+      if (AUTH_ROUTE_PATHS.has(location.pathname)) return;
+
       // Capture current path for redirect after authentication
       // Only include pathname and search to avoid security issues
       const currentPath = location.pathname + location.searchStr;
