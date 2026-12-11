@@ -547,7 +547,6 @@ const OPENROUTER_FREE_FALLBACKS: Record<string, string[]> = {
   'nvidia/nemotron-3.5-super-vl:free': [
     'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
     'meta/muse-ember-1.1:free',
-    'nvidia/nemotron-3-ultra-550b-a55b:free',
   ],
 };
 
